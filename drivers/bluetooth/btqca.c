@@ -941,6 +941,12 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	}
 
 	switch (soc_type) {
+	case QCA_WCN3990:
+		/* Phone 2026-10-28: the WCN3990 accepts this too (status 0). Its
+		 * debug log packets otherwise follow every host wake. Non-fatal.
+		 */
+		qca_disable_soc_logging(hdev);
+		break;
 	case QCA_QCA2066:
 	case QCA_QCA6390:
 	case QCA_WCN3991:
