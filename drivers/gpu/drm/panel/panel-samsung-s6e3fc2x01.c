@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/regulator/consumer.h>
@@ -29,6 +30,7 @@ struct samsung_s6e3fc2x01 {
 	struct mipi_dsi_device *dsi;
 	struct regulator_bulk_data *supplies;
 	struct gpio_desc *reset_gpio;
+	struct mutex brightness_lock;
 };
 
 static const struct regulator_bulk_data s6e3fc2x01_supplies[] = {
@@ -256,14 +258,20 @@ static const struct drm_panel_funcs samsung_s6e3fc2x01_panel_funcs = {
 static int s6e3fc2x01_panel_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct samsung_s6e3fc2x01 *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
+	unsigned long mode_flags;
 	int err;
 
-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	mutex_lock(&ctx->brightness_lock);
+
+	mode_flags = dsi->mode_flags;
+	dsi->mode_flags = mode_flags & ~MIPI_DSI_MODE_LPM;
 
 	err = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
 
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	dsi->mode_flags = mode_flags;
+	mutex_unlock(&ctx->brightness_lock);
 
 	return err < 0 ? err : 0;
 }
@@ -312,6 +320,7 @@ static int s6e3fc2x01_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "Failed to get reset-gpios\n");
 
+	mutex_init(&ctx->brightness_lock);
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
