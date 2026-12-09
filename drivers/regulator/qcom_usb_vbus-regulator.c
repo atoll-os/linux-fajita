@@ -19,6 +19,14 @@
 #define OTG_CURRENT_LIMIT_MASK		GENMASK(2, 0)
 #define OTG_CFG				0x53
 #define OTG_EN_SRC_CFG			BIT(1)
+#define OTG_ENG_OTG_CFG			0xc0
+#define ENG_BUCKBOOST_HALT1_8_MODE	BIT(0)
+
+/* PMI8998: the USBIN peripheral sits 0x200 above the OTG peripheral */
+#define PMI8998_USBIN_CMD_IL		0x240
+#define PMI8998_USBIN_SUSPEND		BIT(0)
+#define PMI8998_USBIN_INT_RT_STS	0x210
+#define PMI8998_USBIN_PLUGIN_RT_STS	BIT(4)
 
 #define PM4125_VBOOST_EN		0x50
 #define PM4125_VBOOST_SEL		0x52
@@ -39,6 +47,90 @@ struct qcom_usb_vbus_reg_data {
 	const unsigned int *volt_table;
 	unsigned int n_voltages;
 	const struct regulator_ops *ops;
+};
+
+struct qcom_usb_vbus {
+	struct regmap *regmap;
+	u32 base;
+	bool usbin_suspend;	/* PMI8998: USBIN is suspended while boosting */
+};
+
+static void qcom_usb_vbus_force_off(struct qcom_usb_vbus *vbus)
+{
+	regmap_update_bits(vbus->regmap, vbus->base + CMD_OTG, OTG_EN, 0);
+	if (vbus->usbin_suspend)
+		regmap_update_bits(vbus->regmap,
+				   vbus->base + PMI8998_USBIN_CMD_IL,
+				   PMI8998_USBIN_SUSPEND, 0);
+}
+
+/*
+ * PMI8998 (SMB2) enable/disable as done by the downstream smb-lib.c
+ * smblib_vbus_regulator_enable(): halt the buck-boost 1-in-8 mode while
+ * boosting and suspend USBIN so the charger does not try to draw from its
+ * own boost output.
+ */
+static int pmi8998_vbus_enable(struct regulator_dev *rdev)
+{
+	struct qcom_usb_vbus *vbus = rdev_get_drvdata(rdev);
+	unsigned int stat;
+	int ret;
+
+	/*
+	 * Never fight another source: if VBUS is already up (PC, charger,
+	 * power bank) do not switch the boost on.
+	 */
+	ret = regmap_read(vbus->regmap, vbus->base + PMI8998_USBIN_INT_RT_STS,
+			  &stat);
+	if (ret)
+		return ret;
+	if (stat & PMI8998_USBIN_PLUGIN_RT_STS) {
+		dev_warn(&rdev->dev, "VBUS already present, not sourcing\n");
+		return -EBUSY;
+	}
+
+	ret = regmap_update_bits(vbus->regmap, vbus->base + OTG_ENG_OTG_CFG,
+				 ENG_BUCKBOOST_HALT1_8_MODE,
+				 ENG_BUCKBOOST_HALT1_8_MODE);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(vbus->regmap, vbus->base + PMI8998_USBIN_CMD_IL,
+				 PMI8998_USBIN_SUSPEND, PMI8998_USBIN_SUSPEND);
+	if (ret)
+		return ret;
+
+	ret = regulator_enable_regmap(rdev);
+	if (ret)
+		regmap_update_bits(vbus->regmap,
+				   vbus->base + PMI8998_USBIN_CMD_IL,
+				   PMI8998_USBIN_SUSPEND, 0);
+	return ret;
+}
+
+static int pmi8998_vbus_disable(struct regulator_dev *rdev)
+{
+	struct qcom_usb_vbus *vbus = rdev_get_drvdata(rdev);
+	int ret;
+
+	ret = regulator_disable_regmap(rdev);
+	if (ret)
+		return ret;
+
+	regmap_update_bits(vbus->regmap, vbus->base + OTG_ENG_OTG_CFG,
+			   ENG_BUCKBOOST_HALT1_8_MODE, 0);
+
+	return regmap_update_bits(vbus->regmap,
+				  vbus->base + PMI8998_USBIN_CMD_IL,
+				  PMI8998_USBIN_SUSPEND, 0);
+}
+
+static const struct regulator_ops pmi8998_usb_vbus_reg_ops = {
+	.enable = pmi8998_vbus_enable,
+	.disable = pmi8998_vbus_disable,
+	.is_enabled = regulator_is_enabled_regmap,
+	.get_current_limit = regulator_get_current_limit_regmap,
+	.set_current_limit = regulator_set_current_limit_regmap,
 };
 
 static const unsigned int pm8150b_curr_table[] = {
@@ -80,7 +172,7 @@ static const struct qcom_usb_vbus_reg_data pmi8998_data = {
 	.csel_mask = OTG_CURRENT_LIMIT_MASK,
 	.curr_table = pmi8998_curr_table,
 	.n_current_limits = ARRAY_SIZE(pmi8998_curr_table),
-	.ops = &qcom_usb_vbus_reg_ops,
+	.ops = &pmi8998_usb_vbus_reg_ops,
 };
 
 static const struct regulator_ops qcom_usb_vbus_pm4125_reg_ops = {
@@ -112,6 +204,8 @@ static int qcom_usb_vbus_regulator_probe(struct platform_device *pdev)
 	struct regmap *regmap;
 	struct regulator_config config = { };
 	struct regulator_init_data *init_data;
+	struct qcom_usb_vbus *vbus;
+	unsigned int val;
 	int ret;
 	u32 base;
 
@@ -129,6 +223,21 @@ static int qcom_usb_vbus_regulator_probe(struct platform_device *pdev)
 	if (!regmap) {
 		dev_err(dev, "Failed to get regmap\n");
 		return -ENOENT;
+	}
+
+	vbus = devm_kzalloc(dev, sizeof(*vbus), GFP_KERNEL);
+	if (!vbus)
+		return -ENOMEM;
+	vbus->regmap = regmap;
+	vbus->base = base;
+	vbus->usbin_suspend = data == &pmi8998_data;
+	platform_set_drvdata(pdev, vbus);
+
+	/* Never start with the port sourcing 5 V (e.g. left on over a warm reboot) */
+	ret = regmap_read(regmap, base + data->cmd_otg, &val);
+	if (!ret && (val & OTG_EN)) {
+		dev_warn(dev, "VBUS output was left on, switching it off\n");
+		qcom_usb_vbus_force_off(vbus);
 	}
 
 	rdesc = devm_kzalloc_obj(dev, *rdesc);
@@ -164,6 +273,7 @@ static int qcom_usb_vbus_regulator_probe(struct platform_device *pdev)
 	config.init_data = init_data;
 	config.of_node = dev->of_node;
 	config.regmap = regmap;
+	config.driver_data = vbus;
 
 	rdev = devm_regulator_register(dev, rdesc, &config);
 	if (IS_ERR(rdev)) {
@@ -176,6 +286,15 @@ static int qcom_usb_vbus_regulator_probe(struct platform_device *pdev)
 	regmap_update_bits(regmap, base + data->otg_cfg, data->otg_en_src_cfg, 0);
 
 	return 0;
+}
+
+/* The PMIC keeps the boost on over a warm reboot: switch it off on shutdown */
+static void qcom_usb_vbus_regulator_shutdown(struct platform_device *pdev)
+{
+	struct qcom_usb_vbus *vbus = platform_get_drvdata(pdev);
+
+	if (vbus)
+		qcom_usb_vbus_force_off(vbus);
 }
 
 static const struct of_device_id qcom_usb_vbus_regulator_match[] = {
@@ -193,6 +312,7 @@ static struct platform_driver qcom_usb_vbus_regulator_driver = {
 		.of_match_table = qcom_usb_vbus_regulator_match,
 	},
 	.probe		= qcom_usb_vbus_regulator_probe,
+	.shutdown	= qcom_usb_vbus_regulator_shutdown,
 };
 module_platform_driver(qcom_usb_vbus_regulator_driver);
 
