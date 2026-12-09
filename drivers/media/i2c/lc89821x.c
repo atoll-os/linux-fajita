@@ -6,6 +6,7 @@
 #include <linux/i2c.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <media/v4l2-cci.h>
@@ -51,6 +52,9 @@ struct lc89821x {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_subdev sd;
 	struct regmap *regmap;
+	/* camera sensor whose "lens-focus" points at us; we are powered while it is */
+	struct device_link *sensor_link;
+	bool powered;
 };
 
 static inline struct lc89821x *sd_to_lc89821x(struct v4l2_subdev *subdev)
@@ -170,6 +174,9 @@ static int __maybe_unused lc89821x_runtime_suspend(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct lc89821x *lc89821x = sd_to_lc89821x(sd);
 
+	mutex_lock(lc89821x->ctrls.lock);
+	lc89821x->powered = false;
+	mutex_unlock(lc89821x->ctrls.lock);
 	lc89821x_power_off(lc89821x);
 	return 0;
 }
@@ -186,7 +193,11 @@ static int __maybe_unused lc89821x_runtime_resume(struct device *dev)
 		return ret;
 	}
 
-	__v4l2_ctrl_handler_setup(&lc89821x->ctrls);
+	/* re-apply the cached focus position, it was not written while off */
+	mutex_lock(lc89821x->ctrls.lock);
+	lc89821x->powered = true;
+	ret = __v4l2_ctrl_handler_setup(&lc89821x->ctrls);
+	mutex_unlock(lc89821x->ctrls.lock);
 
 	return ret;
 }
@@ -195,6 +206,10 @@ static int lc89821x_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct lc89821x *lc89821x =
 		container_of(ctrl->handler, struct lc89821x, ctrls);
+
+	/* while off the value is only cached; runtime_resume writes it */
+	if (!lc89821x->powered)
+		return 0;
 
 	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
 		return lc89821x_set_dac(lc89821x, ctrl->val);
@@ -206,14 +221,28 @@ static const struct v4l2_ctrl_ops lc89821x_ctrl_ops = {
 	.s_ctrl = lc89821x_set_ctrl,
 };
 
+/*
+ * Power follows the sensor, not open file handles: libcamera keeps every
+ * subdev of the graph open all the time, which kept the VCM powered 24/7.
+ * A runtime-PM device link makes the sensor (consumer) resume us (supplier)
+ * whenever it is powered for streaming. Without a linked sensor fall back to
+ * the old behaviour: powered while the subdev node is open.
+ */
 static int lc89821x_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
+	struct lc89821x *lc89821x = sd_to_lc89821x(sd);
+
+	if (lc89821x->sensor_link)
+		return 0;
 	return pm_runtime_resume_and_get(sd->dev);
 }
 
 static int lc89821x_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
-	pm_runtime_put_autosuspend(sd->dev);
+	struct lc89821x *lc89821x = sd_to_lc89821x(sd);
+
+	if (!lc89821x->sensor_link)
+		pm_runtime_put_autosuspend(sd->dev);
 
 	return 0;
 }
@@ -250,6 +279,29 @@ static int lc89821x_init_controls(struct lc89821x *lc89821x)
 	return 0;
 }
 
+static void lc89821x_link_sensor(struct lc89821x *lc89821x, struct device *dev)
+{
+	struct device_node *np, *lens;
+	struct i2c_client *sensor;
+
+	for_each_node_with_property(np, "lens-focus") {
+		lens = of_parse_phandle(np, "lens-focus", 0);
+		of_node_put(lens);
+		if (lens != dev->of_node)
+			continue;
+		sensor = of_find_i2c_device_by_node(np);
+		of_node_put(np);
+		if (!sensor)
+			break;
+		lc89821x->sensor_link = device_link_add(&sensor->dev, dev,
+				DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
+		put_device(&sensor->dev);
+		if (lc89821x->sensor_link)
+			dev_info(dev, "power follows sensor %s\n", dev_name(&sensor->dev));
+		break;
+	}
+}
+
 static int lc89821x_probe(struct i2c_client *client)
 {
 	struct lc89821x *lc89821x;
@@ -261,6 +313,7 @@ static int lc89821x_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	lc89821x->dev = &client->dev;
+	lc89821x->powered = true;
 
 	lc89821x->chip = i2c_get_match_data(client);
 	if (!lc89821x->chip)
@@ -304,6 +357,8 @@ static int lc89821x_probe(struct i2c_client *client)
 
 	lc89821x->sd.entity.function = MEDIA_ENT_F_LENS;
 
+	lc89821x_link_sensor(lc89821x, lc89821x->dev);
+
 	pm_runtime_enable(lc89821x->dev);
 
 	ret = v4l2_async_register_subdev(&lc89821x->sd);
@@ -318,6 +373,8 @@ static int lc89821x_probe(struct i2c_client *client)
 	return 0;
 
 err_pm:
+	if (lc89821x->sensor_link)
+		device_link_del(lc89821x->sensor_link);
 	pm_runtime_disable(lc89821x->dev);
 	media_entity_cleanup(&lc89821x->sd.entity);
 err_free_handler:
@@ -333,6 +390,8 @@ static void lc89821x_remove(struct i2c_client *client)
 	struct device *dev = &client->dev;
 
 	v4l2_async_unregister_subdev(&lc89821x->sd);
+	if (lc89821x->sensor_link)
+		device_link_del(lc89821x->sensor_link);
 	v4l2_ctrl_handler_free(&lc89821x->ctrls);
 	media_entity_cleanup(&lc89821x->sd.entity);
 
@@ -368,6 +427,13 @@ MODULE_DEVICE_TABLE(of, lc89821x_of_table);
 static const struct dev_pm_ops lc89821x_pm_ops = {
 	SET_RUNTIME_PM_OPS(lc89821x_runtime_suspend, lc89821x_runtime_resume,
 			   NULL)
+	/*
+	 * Without system sleep callbacks the PM core marks this device
+	 * RPM_ACTIVE in noirq resume when its sensor resumes, without calling
+	 * runtime_resume: the rails stay off while the status says active.
+	 */
+	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				pm_runtime_force_resume)
 };
 
 static struct i2c_driver lc89821x_i2c_driver = {
