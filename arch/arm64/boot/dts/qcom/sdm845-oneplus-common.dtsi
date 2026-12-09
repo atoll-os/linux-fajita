@@ -925,16 +925,23 @@
 		compatible = "usb-c-connector";
 
 		/*
-		 * Sink only for now, as the PMI8998 charger doesn't provide
-		 * the VBUS output yet. Switch to the dual power role with
-		 * source PDOs, try-power-role and vbus-supply once it is
-		 * supported.
+		 * Dual role, preferring sink: a PC or charger (Rp) makes the
+		 * phone a sink and USB device; only a sink partner (Rd, e.g.
+		 * an OTG adapter) makes it source 5 V and become USB host.
 		 */
-		power-role = "sink";
+		power-role = "dual";
+		try-power-role = "sink";
 		data-role = "dual";
 		self-powered;
 
+		vbus-supply = <&pmi8998_vbus>;
+
+		source-pdos = <PDO_FIXED(5000, 1000,
+					 PDO_FIXED_DUAL_ROLE |
+					 PDO_FIXED_USB_COMM |
+					 PDO_FIXED_DATA_SWAP)>;
 		sink-pdos = <PDO_FIXED(5000, 3000,
+				       PDO_FIXED_DUAL_ROLE |
 				       PDO_FIXED_USB_COMM |
 				       PDO_FIXED_DATA_SWAP)>;
 		op-sink-microwatt = <5000000>;
@@ -982,8 +989,10 @@
 };
 
 &pmi8998_vbus {
-	regulator-min-microamp = <500000>;
-	regulator-max-microamp = <1500000>;
+	/* OTG boost, 5 V out to a USB device */
+	regulator-min-microamp = <250000>;
+	regulator-max-microamp = <1000000>;
+	status = "okay";
 };
 
 &q6afedai {
