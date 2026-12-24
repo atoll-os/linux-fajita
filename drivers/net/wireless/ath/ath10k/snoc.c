@@ -1456,6 +1456,12 @@ static void ath10k_msa_dump_memory(struct ath10k *ar,
 	if (!crash_data || !crash_data->ramdump_buf)
 		return;
 
+	/* The firmware still owns the memory, the CPU must not read it */
+	if (ath10k_snoc_priv(ar)->qmi->msa_early_perm) {
+		ath10k_warn(ar, "msa memory stays with the firmware, not dumped\n");
+		return;
+	}
+
 	mem_layout = ath10k_coredump_get_mem_layout(ar);
 	if (!mem_layout)
 		return;
