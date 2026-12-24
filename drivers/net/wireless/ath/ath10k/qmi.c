@@ -147,8 +147,11 @@ static void ath10k_qmi_early_msa_permissions(struct ath10k_qmi *qmi)
 	qmi->mem_region[1].secure = false;
 	qmi->nr_mem_region = 2;
 
-	if (!ath10k_qmi_setup_msa_permissions(qmi))
-		qmi->msa_early_perm = true;
+	if (ath10k_qmi_setup_msa_permissions(qmi))
+		return;
+
+	qmi->msa_early_perm = true;
+	ath10k_info(ar, "msa memory assigned at probe\n");
 }
 
 /* Taking the memory back now could hang the SoC: refuse other regions */
