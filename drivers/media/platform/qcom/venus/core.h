@@ -10,6 +10,7 @@
 #include <linux/bitops.h>
 #include <linux/dma-mapping.h>
 #include <linux/list.h>
+#include <linux/spinlock.h>
 #include <media/videobuf2-v4l2.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -175,6 +176,8 @@ struct venus_format {
  * @error:	an error returned during last HFI sync operations
  * @sys_error:	an error flag that signal system error event
  * @sys_err_done: a waitqueue to wait for system error recovery end
+ * @irq_lock:	protects @irq_masked and the state of the interrupt line
+ * @irq_masked:	true while the driver keeps the interrupt masked after an error
  * @core_ops:	the core operations
  * @pm_ops:	a pointer to pm operations
  * @pm_lock:	a lock for PM operations
@@ -237,6 +240,8 @@ struct venus_core {
 	unsigned int error;
 	unsigned long sys_error;
 	wait_queue_head_t sys_err_done;
+	raw_spinlock_t irq_lock;
+	bool irq_masked;
 	const struct hfi_core_ops *core_ops;
 	const struct venus_pm_ops *pm_ops;
 	struct mutex pm_lock;

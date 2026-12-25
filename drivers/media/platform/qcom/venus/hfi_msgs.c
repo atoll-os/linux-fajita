@@ -807,6 +807,18 @@ static struct venus_inst *to_instance(struct venus_core *core, u32 session_id)
 	return NULL;
 }
 
+/*
+ * A system error belongs to no session. Do not look for one: that takes
+ * core->lock, which the recovery holds while it waits for the firmware.
+ */
+static bool is_sys_error(struct hfi_pkt_hdr *hdr)
+{
+	struct hfi_msg_event_notify_pkt *pkt = (void *)hdr;
+
+	return hdr->pkt_type == HFI_MSG_EVENT_NOTIFY &&
+	       pkt->event_id == HFI_EVENT_SYS_ERROR;
+}
+
 u32 hfi_process_msg_packet(struct venus_core *core, struct hfi_pkt_hdr *hdr)
 {
 	const struct hfi_done_handler *handler;
@@ -834,7 +846,7 @@ u32 hfi_process_msg_packet(struct venus_core *core, struct hfi_pkt_hdr *hdr)
 		return hdr->pkt_type;
 	}
 
-	if (handler->is_sys_pkt) {
+	if (handler->is_sys_pkt || is_sys_error(hdr)) {
 		inst = NULL;
 	} else {
 		struct hfi_session_pkt *pkt;
@@ -847,10 +859,6 @@ u32 hfi_process_msg_packet(struct venus_core *core, struct hfi_pkt_hdr *hdr)
 				 pkt->shdr.session_id,
 				 handler ? handler->pkt : 0);
 
-		/*
-		 * Event of type HFI_EVENT_SYS_ERROR will not have any session
-		 * associated with it
-		 */
 		if (!inst && hdr->pkt_type != HFI_MSG_EVENT_NOTIFY) {
 			dev_err(dev, "got invalid session id:%x\n",
 				pkt->shdr.session_id);
