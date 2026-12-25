@@ -57,12 +57,21 @@ static void venus_coredump(struct venus_core *core)
 }
 
 /*
+ * Not on a per-CPU queue: work bound to the CPU that takes the interrupt would
+ * starve in an interrupt storm.
+ */
+static void venus_queue_recovery(struct venus_core *core, unsigned int delay_ms)
+{
+	queue_delayed_work(system_dfl_wq, &core->work, msecs_to_jiffies(delay_ms));
+}
+
+/*
  * After a system error the interrupt stays masked until the firmware has been
  * booted again: a dead firmware can leave the level interrupt asserted.
  * @irq_masked keeps disable_irq() and enable_irq() balanced however many errors
- * are reported meanwhile.
+ * are reported meanwhile. May be called from the interrupt handler.
  */
-static void venus_irq_mask(struct venus_core *core)
+void venus_irq_mask(struct venus_core *core)
 {
 	unsigned long flags;
 
@@ -116,7 +125,7 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
 	mutex_unlock(&core->lock);
 
-	schedule_delayed_work(&core->work, msecs_to_jiffies(10));
+	venus_queue_recovery(core, 10);
 }
 
 static const struct hfi_core_ops venus_core_ops = {
@@ -220,7 +229,7 @@ static void venus_sys_error_handler(struct work_struct *work)
 		dev_warn_ratelimited(core->dev,
 				     "System error has occurred, recovery failed to %s\n",
 				     err_msg);
-		schedule_delayed_work(&core->work, msecs_to_jiffies(10));
+		venus_queue_recovery(core, 10);
 		return;
 	}
 
