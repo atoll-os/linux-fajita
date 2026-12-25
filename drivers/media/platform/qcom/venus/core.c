@@ -56,6 +56,9 @@ static void venus_coredump(struct venus_core *core)
 	dev_coredumpv(dev, data, mem_size, GFP_KERNEL);
 }
 
+/* The delays between them: 20, 40, ... 640 ms, then 1 s */
+#define VENUS_RECOVERY_MAX_ATTEMPTS	10
+
 /*
  * Not on a per-CPU queue: work bound to the CPU that takes the interrupt would
  * starve in an interrupt storm.
@@ -125,12 +128,43 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
 	mutex_unlock(&core->lock);
 
+	core->recovery_attempts = 0;
 	venus_queue_recovery(core, 10);
 }
 
 static const struct hfi_core_ops venus_core_ops = {
 	.event_notify = venus_event_notify,
 };
+
+/* Called when a user comes or goes: that can be what the recovery waited for */
+void venus_recovery_rearm(struct venus_core *core)
+{
+	if (!test_and_clear_bit(0, &core->recovery_failed))
+		return;
+
+	core->recovery_attempts = 0;
+	venus_queue_recovery(core, 100);
+}
+
+int venus_wait_recovery(struct venus_core *core, bool nonblock)
+{
+	int ret;
+
+	if (!test_bit(0, &core->sys_error))
+		return 0;
+
+	if (nonblock)
+		return test_bit(0, &core->recovery_failed) ? -EIO : -EAGAIN;
+
+	ret = wait_event_interruptible(core->sys_err_done,
+				       !test_bit(0, &core->sys_error) ||
+				       test_bit(0, &core->recovery_failed));
+	if (ret)
+		return ret;
+
+	return test_bit(0, &core->sys_error) ? -EIO : 0;
+}
+EXPORT_SYMBOL_GPL(venus_wait_recovery);
 
 #define RPM_WAIT_FOR_IDLE_MAX_ATTEMPTS 10
 
@@ -229,7 +263,16 @@ static void venus_sys_error_handler(struct work_struct *work)
 		dev_warn_ratelimited(core->dev,
 				     "System error has occurred, recovery failed to %s\n",
 				     err_msg);
-		venus_queue_recovery(core, 10);
+		if (++core->recovery_attempts < VENUS_RECOVERY_MAX_ATTEMPTS) {
+			venus_queue_recovery(core, min(10U << core->recovery_attempts,
+						       1000U));
+			return;
+		}
+
+		dev_err(core->dev, "giving up after %u failed recoveries\n",
+			core->recovery_attempts);
+		set_bit(0, &core->recovery_failed);
+		wake_up_all(&core->sys_err_done);
 		return;
 	}
 
@@ -751,6 +794,8 @@ void venus_close_common(struct venus_inst *inst, struct file *filp)
 
 	mutex_destroy(&inst->lock);
 	mutex_destroy(&inst->ctx_q_lock);
+
+	venus_recovery_rearm(inst->core);
 }
 EXPORT_SYMBOL_GPL(venus_close_common);
 
