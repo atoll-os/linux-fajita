@@ -171,6 +171,21 @@ static int venc_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 	return 0;
 }
 
+/*
+ * The firmware refuses a bitstream buffer of less than one byte per pixel of
+ * the frame, rounded up to macroblocks, and then waits for a larger one
+ * without reporting an error. venus_helper_get_framesz() is meant for the
+ * decoder too and stays below that from 1280x720 on, so apply the size the
+ * vendor driver uses as the lower limit.
+ */
+static u32 venc_get_bitstream_size(u32 pixfmt, u32 width, u32 height)
+{
+	u32 sz = ALIGN(width, 32) * ALIGN(height, 32) * 3 / 2;
+
+	return max(ALIGN(sz, SZ_4K),
+		   venus_helper_get_framesz(pixfmt, width, height));
+}
+
 static const struct venus_format *
 venc_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 {
@@ -211,9 +226,14 @@ venc_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 	pixmp->num_planes = fmt->num_planes;
 	pixmp->flags = 0;
 
-	sizeimage = venus_helper_get_framesz(pixmp->pixelformat,
-					     pixmp->width,
-					     pixmp->height);
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		sizeimage = venc_get_bitstream_size(pixmp->pixelformat,
+						    pixmp->width,
+						    pixmp->height);
+	else
+		sizeimage = venus_helper_get_framesz(pixmp->pixelformat,
+						     pixmp->width,
+						     pixmp->height);
 	pfmt[0].sizeimage = max(ALIGN(pfmt[0].sizeimage, SZ_4K), sizeimage);
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
@@ -1153,9 +1173,8 @@ static int venc_queue_setup(struct vb2_queue *q,
 		*num_planes = inst->fmt_cap->num_planes;
 		*num_buffers = max(*num_buffers, min);
 		inst->num_output_bufs = *num_buffers;
-		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
-						    inst->width,
-						    inst->height);
+		sizes[0] = venc_get_bitstream_size(inst->fmt_cap->pixfmt,
+						   inst->width, inst->height);
 		sizes[0] = max(sizes[0], inst->output_buf_size);
 		inst->output_buf_size = sizes[0];
 		break;
