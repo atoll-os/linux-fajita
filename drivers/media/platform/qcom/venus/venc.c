@@ -442,6 +442,7 @@ static int venc_s_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
 	struct v4l2_outputparm *out = &a->parm.output;
 	struct v4l2_fract *timeperframe = &out->timeperframe;
 	u64 us_per_frame, fps;
+	bool set;
 	int ret = 0;
 
 	if (a->type != V4L2_BUF_TYPE_VIDEO_OUTPUT &&
@@ -450,6 +451,8 @@ static int venc_s_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
 
 	memset(out->reserved, 0, sizeof(out->reserved));
 
+	/* a zero means: keep the current value */
+	set = timeperframe->numerator && timeperframe->denominator;
 	if (!timeperframe->denominator)
 		timeperframe->denominator = inst->timeperframe.denominator;
 	if (!timeperframe->numerator)
@@ -473,6 +476,8 @@ static int venc_s_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
 
 	mutex_lock(&inst->lock);
 	inst->timeperframe = *timeperframe;
+	if (set)
+		inst->timeperframe_set = true;
 	inst->fps = fps;
 	if (inst->streamon_out && inst->streamon_cap)
 		ret = venc_set_framerate(inst);
@@ -905,6 +910,22 @@ static int venc_set_properties(struct venus_inst *inst)
 	ret = hfi_session_set_property(inst, ptype, &rate_control);
 	if (ret)
 		return ret;
+
+	/*
+	 * With a constant frame rate the budget of a frame follows from the
+	 * frame interval, if the client has set one. The buffer timestamps are
+	 * only there to match buffers, some clients put frame numbers into them.
+	 */
+	if (inst->timeperframe_set &&
+	    inst->core->res->hfi_version == HFI_VERSION_4XX &&
+	    (rate_control == HFI_RATE_CONTROL_VBR_CFR ||
+	     rate_control == HFI_RATE_CONTROL_CBR_CFR)) {
+		ptype = HFI_PROPERTY_PARAM_VENC_DISABLE_RC_TIMESTAMP;
+		en.enable = 1;
+		ret = hfi_session_set_property(inst, ptype, &en);
+		if (ret)
+			return ret;
+	}
 
 	if (rate_control == HFI_RATE_CONTROL_CQ && ctr->const_quality) {
 		struct hfi_heic_frame_quality quality = {};
