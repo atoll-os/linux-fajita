@@ -389,12 +389,36 @@ venc_s_selection(struct file *file, void *fh, struct v4l2_selection *s)
 	return 0;
 }
 
+static int venc_pm_get_put(struct venus_inst *inst);
+
+/* in Q16, as the firmware wants it */
+static u32 venc_get_framerate(struct venus_inst *inst)
+{
+	u64 rate = (u64)inst->timeperframe.denominator << 16;
+
+	do_div(rate, inst->timeperframe.numerator);
+
+	return clamp_t(u64, rate, 1 << 16, VENUS_MAX_FPS << 16);
+}
+
+static int venc_set_framerate(struct venus_inst *inst)
+{
+	struct hfi_framerate frate = {
+		.buffer_type = HFI_BUFFER_OUTPUT,
+		.framerate = venc_get_framerate(inst),
+	};
+
+	return hfi_session_set_property(inst, HFI_PROPERTY_CONFIG_FRAME_RATE,
+					&frate);
+}
+
 static int venc_s_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
 {
 	struct venus_inst *inst = to_inst(file);
 	struct v4l2_outputparm *out = &a->parm.output;
 	struct v4l2_fract *timeperframe = &out->timeperframe;
 	u64 us_per_frame, fps;
+	int ret = 0;
 
 	if (a->type != V4L2_BUF_TYPE_VIDEO_OUTPUT &&
 	    a->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
@@ -416,10 +440,21 @@ static int venc_s_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
 	fps = USEC_PER_SEC / (u32)us_per_frame;
 	fps = min(VENUS_MAX_FPS, fps);
 
+	/* The core may have been powered off if the stream had a pause */
+	if (inst->streamon_out && inst->streamon_cap) {
+		ret = venc_pm_get_put(inst);
+		if (ret)
+			return ret;
+	}
+
+	mutex_lock(&inst->lock);
 	inst->timeperframe = *timeperframe;
 	inst->fps = fps;
+	if (inst->streamon_out && inst->streamon_cap)
+		ret = venc_set_framerate(inst);
+	mutex_unlock(&inst->lock);
 
-	return 0;
+	return ret;
 }
 
 static int venc_g_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
@@ -662,7 +697,6 @@ static int venc_set_properties(struct venus_inst *inst)
 {
 	struct venc_controls *ctr = &inst->controls.enc;
 	struct hfi_intra_period intra_period;
-	struct hfi_framerate frate;
 	struct hfi_bitrate brate;
 	struct hfi_idr_period idrp;
 	struct hfi_quantization quant;
@@ -679,11 +713,7 @@ static int venc_set_properties(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
-	ptype = HFI_PROPERTY_CONFIG_FRAME_RATE;
-	frate.buffer_type = HFI_BUFFER_OUTPUT;
-	frate.framerate = inst->fps * (1 << 16);
-
-	ret = hfi_session_set_property(inst, ptype, &frate);
+	ret = venc_set_framerate(inst);
 	if (ret)
 		return ret;
 
