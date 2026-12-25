@@ -189,6 +189,13 @@ static void venus_sys_error_handler(struct work_struct *work)
 	core->ops->core_deinit(core);
 	core->state = CORE_UNINIT;
 
+	/*
+	 * An active child keeps the core powered, and only a power cycle
+	 * brings a dead firmware back: do not wait for the autosuspend.
+	 */
+	pm_runtime_suspend(core->dev_dec);
+	pm_runtime_suspend(core->dev_enc);
+
 	for (i = 0; i < max_attempts; i++) {
 		if (!pm_runtime_active(core->dev_dec) && !pm_runtime_active(core->dev_enc))
 			break;
