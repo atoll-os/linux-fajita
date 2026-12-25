@@ -178,6 +178,8 @@ struct venus_format {
  * @sys_err_done: a waitqueue to wait for system error recovery end
  * @irq_lock:	protects @irq_masked and the state of the interrupt line
  * @irq_masked:	true while the driver keeps the interrupt masked after an error
+ * @recovery_attempts:	failed recoveries since the last system error
+ * @recovery_failed:	set when the driver gave up recovering
  * @core_ops:	the core operations
  * @pm_ops:	a pointer to pm operations
  * @pm_lock:	a lock for PM operations
@@ -242,6 +244,8 @@ struct venus_core {
 	wait_queue_head_t sys_err_done;
 	raw_spinlock_t irq_lock;
 	bool irq_masked;
+	unsigned int recovery_attempts;
+	unsigned long recovery_failed;
 	const struct hfi_core_ops *core_ops;
 	const struct venus_pm_ops *pm_ops;
 	struct mutex pm_lock;
@@ -611,4 +615,6 @@ is_fw_rev_or_older(struct venus_core *core, u32 vmajor, u32 vminor, u32 vrev)
 
 void venus_close_common(struct venus_inst *inst, struct file *filp);
 void venus_irq_mask(struct venus_core *core);
+void venus_recovery_rearm(struct venus_core *core);
+int venus_wait_recovery(struct venus_core *core, bool nonblock);
 #endif

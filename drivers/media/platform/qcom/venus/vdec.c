@@ -946,15 +946,9 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		return 0;
 	}
 
-	if (test_bit(0, &core->sys_error)) {
-		if (inst->nonblock)
-			return -EAGAIN;
-
-		ret = wait_event_interruptible(core->sys_err_done,
-					       !test_bit(0, &core->sys_error));
-		if (ret)
-			return ret;
-	}
+	ret = venus_wait_recovery(core, inst->nonblock);
+	if (ret)
+		return ret;
 
 	ret = vdec_pm_get(inst);
 	if (ret)
