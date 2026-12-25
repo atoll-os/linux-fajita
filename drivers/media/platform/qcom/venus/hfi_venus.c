@@ -114,6 +114,9 @@ enum venus_state {
 struct venus_hfi_device {
 	struct venus_core *core;
 	u32 irq_status;
+	atomic_t idle_irqs;
+	unsigned long idle_irqs_start;
+	unsigned long irq_storm;
 	u32 last_packet_type;
 	bool power_enabled;
 	bool suspended;
@@ -128,6 +131,12 @@ struct venus_hfi_device {
 	u8 pkt_buf[IFACEQ_VAR_HUGE_PKT_SIZE];
 	u8 dbg_buf[IFACEQ_VAR_HUGE_PKT_SIZE];
 };
+
+/*
+ * Interrupts within a second without a single message from the firmware. A dead
+ * firmware raises tens of thousands, a live one a handful.
+ */
+#define VENUS_MAX_IDLE_IRQS		1000
 
 static bool venus_pkt_debug;
 int venus_fw_debug = HFI_DEBUG_MSG_ERROR | HFI_DEBUG_MSG_FATAL;
@@ -1102,6 +1111,7 @@ static irqreturn_t venus_isr_thread(struct venus_core *core)
 
 
 	while (!venus_iface_msgq_read(hdev, pkt)) {
+		atomic_set(&hdev->idle_irqs, 0);
 		msg_ret = hfi_process_msg_packet(core, pkt);
 		switch (msg_ret) {
 		case HFI_MSG_EVENT_NOTIFY:
@@ -1126,7 +1136,37 @@ static irqreturn_t venus_isr_thread(struct venus_core *core)
 
 	venus_flush_debug_queue(hdev);
 
+	if (test_and_clear_bit(0, &hdev->irq_storm)) {
+		dev_err(core->dev, "firmware is dead, interrupt storm (status %#x)\n",
+			hdev->irq_status);
+		venus_set_state(hdev, VENUS_STATE_DEINIT);
+		venus_sfr_print(hdev);
+		hfi_process_watchdog_timeout(core);
+	}
+
 	return IRQ_HANDLED;
+}
+
+/*
+ * A dead firmware does not send HFI_EVENT_SYS_ERROR, but it can leave the level
+ * interrupt asserted. Clearing it does not help then, and the storm starves
+ * everything else on this CPU, storage included. Mask the interrupt at once and
+ * let the thread start the recovery.
+ */
+static void venus_check_irq_storm(struct venus_hfi_device *hdev, u32 status)
+{
+	if (time_after(jiffies, hdev->idle_irqs_start + HZ)) {
+		hdev->idle_irqs_start = jiffies;
+		atomic_set(&hdev->idle_irqs, 0);
+	}
+
+	if (atomic_inc_return(&hdev->idle_irqs) < VENUS_MAX_IDLE_IRQS)
+		return;
+
+	atomic_set(&hdev->idle_irqs, 0);
+	hdev->irq_status = status;
+	venus_irq_mask(hdev->core);
+	set_bit(0, &hdev->irq_storm);
 }
 
 static irqreturn_t venus_isr(struct venus_core *core)
@@ -1163,6 +1203,8 @@ static irqreturn_t venus_isr(struct venus_core *core)
 	writel(1, cpu_cs_base + CPU_CS_A2HSOFTINTCLR);
 	if (!(IS_IRIS2(core) || IS_IRIS2_1(core) || IS_AR50_LITE(core)))
 		writel(status, wrapper_base + WRAPPER_INTR_CLEAR);
+
+	venus_check_irq_storm(hdev, status);
 
 	return IRQ_WAKE_THREAD;
 }
