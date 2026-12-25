@@ -919,7 +919,7 @@ static int venc_set_properties(struct venus_inst *inst)
 	 * frame interval, if the client has set one. The buffer timestamps are
 	 * only there to match buffers, some clients put frame numbers into them.
 	 */
-	if (inst->timeperframe_set &&
+	if (!venus_test_rc_ts && inst->timeperframe_set &&
 	    inst->core->res->hfi_version == HFI_VERSION_4XX &&
 	    (rate_control == HFI_RATE_CONTROL_VBR_CFR ||
 	     rate_control == HFI_RATE_CONTROL_CBR_CFR)) {

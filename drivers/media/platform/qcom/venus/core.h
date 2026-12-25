@@ -630,6 +630,7 @@ extern bool venus_test_perf_mode;
 extern unsigned int venus_test_guard_kb;
 extern bool venus_test_old_size;
 extern unsigned int venus_test_cut_kb;
+extern bool venus_test_rc_ts;
 #define venus_log(dev, fmt, ...) \
 	do { if (venus_test_log) dev_info(dev, "TEST " fmt, ##__VA_ARGS__); } while (0)
 void venus_recovery_rearm(struct venus_core *core);
