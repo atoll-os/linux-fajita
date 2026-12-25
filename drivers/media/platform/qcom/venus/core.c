@@ -56,6 +56,48 @@ static void venus_coredump(struct venus_core *core)
 	dev_coredumpv(dev, data, mem_size, GFP_KERNEL);
 }
 
+/* The delays between them: 20, 40, ... 640 ms, then 1 s */
+#define VENUS_RECOVERY_MAX_ATTEMPTS	10
+
+/*
+ * Not on a per-CPU queue: work bound to the CPU that takes the interrupt would
+ * starve in an interrupt storm.
+ */
+static void venus_queue_recovery(struct venus_core *core, unsigned int delay_ms)
+{
+	queue_delayed_work(system_dfl_wq, &core->work, msecs_to_jiffies(delay_ms));
+}
+
+/*
+ * After a system error the interrupt stays masked until the firmware has been
+ * booted again: a dead firmware can leave the level interrupt asserted.
+ * @irq_masked keeps disable_irq() and enable_irq() balanced however many errors
+ * are reported meanwhile. May be called from the interrupt handler.
+ */
+void venus_irq_mask(struct venus_core *core)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&core->irq_lock, flags);
+	if (!core->irq_masked) {
+		core->irq_masked = true;
+		disable_irq_nosync(core->irq);
+	}
+	raw_spin_unlock_irqrestore(&core->irq_lock, flags);
+}
+
+static void venus_irq_unmask(struct venus_core *core)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&core->irq_lock, flags);
+	if (core->irq_masked) {
+		core->irq_masked = false;
+		enable_irq(core->irq);
+	}
+	raw_spin_unlock_irqrestore(&core->irq_lock, flags);
+}
+
 static void venus_event_notify(struct venus_core *core, u32 event)
 {
 	struct venus_inst *inst;
@@ -68,20 +110,61 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 		return;
 	}
 
+	venus_irq_mask(core);
+
+	if (test_and_set_bit(0, &core->sys_error)) {
+		/*
+		 * The recovery is running and may be waiting for the firmware
+		 * to answer, with core->lock held: end that wait.
+		 */
+		core->error = HFI_ERR_SYS_FATAL;
+		complete(&core->done);
+		return;
+	}
+
 	mutex_lock(&core->lock);
-	set_bit(0, &core->sys_error);
 	set_bit(0, &core->dump_core);
 	list_for_each_entry(inst, &core->instances, list)
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
 	mutex_unlock(&core->lock);
 
-	disable_irq_nosync(core->irq);
-	schedule_delayed_work(&core->work, msecs_to_jiffies(10));
+	core->recovery_attempts = 0;
+	venus_queue_recovery(core, 10);
 }
 
 static const struct hfi_core_ops venus_core_ops = {
 	.event_notify = venus_event_notify,
 };
+
+/* Called when a user comes or goes: that can be what the recovery waited for */
+void venus_recovery_rearm(struct venus_core *core)
+{
+	if (!test_and_clear_bit(0, &core->recovery_failed))
+		return;
+
+	core->recovery_attempts = 0;
+	venus_queue_recovery(core, 100);
+}
+
+int venus_wait_recovery(struct venus_core *core, bool nonblock)
+{
+	int ret;
+
+	if (!test_bit(0, &core->sys_error))
+		return 0;
+
+	if (nonblock)
+		return test_bit(0, &core->recovery_failed) ? -EIO : -EAGAIN;
+
+	ret = wait_event_interruptible(core->sys_err_done,
+				       !test_bit(0, &core->sys_error) ||
+				       test_bit(0, &core->recovery_failed));
+	if (ret)
+		return ret;
+
+	return test_bit(0, &core->sys_error) ? -EIO : 0;
+}
+EXPORT_SYMBOL_GPL(venus_wait_recovery);
 
 #define RPM_WAIT_FOR_IDLE_MAX_ATTEMPTS 10
 
@@ -91,7 +174,10 @@ static void venus_sys_error_handler(struct work_struct *work)
 			container_of(work, struct venus_core, work.work);
 	int ret, i, max_attempts = RPM_WAIT_FOR_IDLE_MAX_ATTEMPTS;
 	const char *err_msg = "";
-	bool failed = false, irq_enabled;
+	bool failed = false;
+
+	/* The interrupt is masked, let a running handler finish */
+	synchronize_irq(core->irq);
 
 	ret = pm_runtime_get_sync(core->dev);
 	if (ret < 0) {
@@ -147,14 +233,8 @@ static void venus_sys_error_handler(struct work_struct *work)
 		failed = true;
 	}
 
-	/*
-	 * With the firmware not booted, its level interrupt can stay asserted
-	 * and unmasking it storms the CPU this worker runs on, starving the
-	 * recovery itself. Keep it masked and retry.
-	 */
-	irq_enabled = !failed;
-	if (irq_enabled)
-		enable_irq(core->irq);
+	if (!failed)
+		venus_irq_unmask(core);
 
 	mutex_unlock(&core->lock);
 
@@ -168,22 +248,36 @@ static void venus_sys_error_handler(struct work_struct *work)
 
 	pm_runtime_put_sync(core->dev);
 
+	/* The new firmware may have failed as well since the unmask */
+	raw_spin_lock_irq(&core->irq_lock);
+	if (!failed && core->irq_masked) {
+		err_msg = "keep the firmware running";
+		failed = true;
+	}
+	if (!failed)
+		clear_bit(0, &core->sys_error);
+	raw_spin_unlock_irq(&core->irq_lock);
+
 	if (failed) {
-		if (irq_enabled)
-			disable_irq_nosync(core->irq);
+		venus_irq_mask(core);
 		dev_warn_ratelimited(core->dev,
 				     "System error has occurred, recovery failed to %s\n",
 				     err_msg);
-		schedule_delayed_work(&core->work, msecs_to_jiffies(10));
+		if (++core->recovery_attempts < VENUS_RECOVERY_MAX_ATTEMPTS) {
+			venus_queue_recovery(core, min(10U << core->recovery_attempts,
+						       1000U));
+			return;
+		}
+
+		dev_err(core->dev, "giving up after %u failed recoveries\n",
+			core->recovery_attempts);
+		set_bit(0, &core->recovery_failed);
+		wake_up_all(&core->sys_err_done);
 		return;
 	}
 
 	dev_warn(core->dev, "system error has occurred (recovered)\n");
-
-	mutex_lock(&core->lock);
-	clear_bit(0, &core->sys_error);
 	wake_up_all(&core->sys_err_done);
-	mutex_unlock(&core->lock);
 }
 
 static u32 to_v4l2_codec_type(u32 codec)
@@ -495,6 +589,7 @@ static int venus_probe(struct platform_device *pdev)
 
 	INIT_LIST_HEAD(&core->instances);
 	mutex_init(&core->lock);
+	raw_spin_lock_init(&core->irq_lock);
 	INIT_DELAYED_WORK(&core->work, venus_sys_error_handler);
 	init_waitqueue_head(&core->sys_err_done);
 
@@ -581,6 +676,7 @@ err_remove_dynamic_nodes:
 err_core_deinit:
 	hfi_core_deinit(core, false);
 err_venus_shutdown:
+	disable_delayed_work_sync(&core->work);
 	venus_shutdown(core);
 err_firmware_deinit:
 	venus_firmware_deinit(core);
@@ -606,7 +702,7 @@ static void venus_remove(struct platform_device *pdev)
 	struct device *dev = core->dev;
 	int ret;
 
-	cancel_delayed_work_sync(&core->work);
+	disable_delayed_work_sync(&core->work);
 	ret = pm_runtime_get_sync(dev);
 	WARN_ON(ret < 0);
 
@@ -699,6 +795,8 @@ void venus_close_common(struct venus_inst *inst, struct file *filp)
 
 	mutex_destroy(&inst->lock);
 	mutex_destroy(&inst->ctx_q_lock);
+
+	venus_recovery_rearm(inst->core);
 }
 EXPORT_SYMBOL_GPL(venus_close_common);
 
