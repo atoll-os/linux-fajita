@@ -1399,6 +1399,22 @@ error:
 	return ret;
 }
 
+static void venc_stop_streaming(struct vb2_queue *q)
+{
+	struct venus_inst *inst = vb2_get_drv_priv(q);
+
+	venus_helper_vb2_stop_streaming(q);
+
+	/*
+	 * The session is gone and a drain with it. vb2 queues the buffers of
+	 * the next start before it calls start_streaming: left at STOPPED,
+	 * venc_vb2_buf_queue() would hand all of them back empty.
+	 */
+	mutex_lock(&inst->lock);
+	inst->enc_state = VENUS_ENC_STATE_INIT;
+	mutex_unlock(&inst->lock);
+}
+
 static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
@@ -1427,7 +1443,7 @@ static const struct vb2_ops venc_vb2_ops = {
 	.buf_cleanup = venc_buf_cleanup,
 	.buf_prepare = venus_helper_vb2_buf_prepare,
 	.start_streaming = venc_start_streaming,
-	.stop_streaming = venus_helper_vb2_stop_streaming,
+	.stop_streaming = venc_stop_streaming,
 	.buf_queue = venc_vb2_buf_queue,
 };
 
