@@ -644,6 +644,12 @@ struct ath10k_hw_params {
 	 * time out.
 	 */
 	bool no_pairwise_key_del_ind;
+
+	/* The firmware handles PMF for a peer that has the PMF peer flag,
+	 * although the firmware file does not advertise
+	 * ATH10K_FW_FEATURE_MFP_SUPPORT.
+	 */
+	bool peer_pmf_support;
 };
 
 struct htt_resp;
