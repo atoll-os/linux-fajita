@@ -258,6 +258,14 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 		buf->type = bufreq.type;
 		buf->size = bufreq.size;
 		buf->alloc = buf->size + min(venus_test_guard_kb, 4096U) * SZ_1K;
+		if (venus_test_cut_kb && inst->session_type == VIDC_SESSION_TYPE_ENC &&
+		    type == HFI_BUFFER_INTERNAL_SCRATCH_1(inst->core->res->hfi_version)) {
+			buf->alloc = PAGE_ALIGN(buf->size) -
+				     min_t(size_t, venus_test_cut_kb * SZ_1K,
+					   ALIGN_DOWN(buf->size / 2, SZ_4K));
+			dev_info(dev, "TEST scratch 1 cut on purpose: %zu of %zu bytes mapped\n",
+				 buf->alloc, buf->size);
+		}
 		buf->attrs = DMA_ATTR_WRITE_COMBINE |
 			     DMA_ATTR_NO_KERNEL_MAPPING;
 		buf->va = dma_alloc_attrs(dev, buf->alloc, &buf->da, GFP_KERNEL,
@@ -273,10 +281,11 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 		bd.num_buffers = 1;
 		bd.device_addr = buf->da;
 
-		venus_log(dev, "internal type %#x: %#llx..%#llx, guard to %#llx, count %u, align %u\n",
-			  buf->type, (u64)buf->da, (u64)buf->da + buf->size,
-			  (u64)buf->da + buf->alloc, bufreq.count_actual,
-			  bufreq.alignment);
+		if (venus_test_log || venus_test_old_size || venus_test_cut_kb)
+			dev_info(dev, "TEST internal type %#x: %#llx..%#llx, guard to %#llx, count %u, align %u\n",
+				 buf->type, (u64)buf->da, (u64)buf->da + buf->size,
+				 (u64)buf->da + buf->alloc, bufreq.count_actual,
+				 bufreq.alignment);
 
 		ret = hfi_session_set_buffers(inst, &bd);
 		if (ret) {

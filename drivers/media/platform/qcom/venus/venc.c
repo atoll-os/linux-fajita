@@ -186,6 +186,9 @@ static u32 venc_get_bitstream_size(u32 pixfmt, u32 width, u32 height)
 {
 	u32 sz = ALIGN(width, 32) * ALIGN(height, 32) * 3 / 2;
 
+	if (venus_test_old_size)
+		return venus_helper_get_framesz(pixfmt, width, height);
+
 	return max(ALIGN(sz, SZ_4K),
 		   venus_helper_get_framesz(pixfmt, width, height));
 }

@@ -49,6 +49,13 @@ unsigned int venus_test_guard_kb;
 module_param_named(test_guard_kb, venus_test_guard_kb, uint, 0644);
 MODULE_PARM_DESC(test_guard_kb, "allocate this much more behind each internal buffer, unknown to the firmware");
 EXPORT_SYMBOL_GPL(venus_test_log);
+bool venus_test_old_size;
+module_param_named(test_old_size, venus_test_old_size, bool, 0644);
+MODULE_PARM_DESC(test_old_size, "bitstream buffers as small as before the fix: wide frames stand still");
+EXPORT_SYMBOL_GPL(venus_test_old_size);
+unsigned int venus_test_cut_kb;
+module_param_named(test_cut_kb, venus_test_cut_kb, uint, 0644);
+MODULE_PARM_DESC(test_cut_kb, "DANGER: leave the last KiB of the encoder's scratch 1 buffer unmapped, to provoke a memory fault");
 
 static void venus_coredump(struct venus_core *core)
 {
