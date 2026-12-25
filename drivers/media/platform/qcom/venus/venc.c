@@ -1750,5 +1750,15 @@ static struct platform_driver qcom_venus_enc_driver = {
 };
 module_platform_driver(qcom_venus_enc_driver);
 
+/*
+ * Not upstream: a mark for user space. Without the fixes before it, a failed
+ * encode can hang the storage of the OnePlus 6T, so Atoll's udev rule opens the
+ * encoder only where /sys/module/venus_enc/parameters/enc_safe reads Y.
+ * venus_enc.enc_safe=0 on the command line keeps it closed.
+ */
+static bool enc_safe = true;
+module_param(enc_safe, bool, 0444);
+MODULE_PARM_DESC(enc_safe, "A failed encode does not hang the system (read-only mark for user space)");
+
 MODULE_DESCRIPTION("Qualcomm Venus video encoder driver");
 MODULE_LICENSE("GPL v2");
