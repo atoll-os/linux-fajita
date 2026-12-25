@@ -621,6 +621,15 @@ is_fw_rev_or_older(struct venus_core *core, u32 vmajor, u32 vminor, u32 vrev)
 
 void venus_close_common(struct venus_inst *inst, struct file *filp);
 void venus_irq_mask(struct venus_core *core);
+
+/* Test kernel only: see core.c */
+extern bool venus_test_log;
+extern unsigned int venus_test_core;
+extern unsigned int venus_test_work_mode;
+extern bool venus_test_perf_mode;
+extern unsigned int venus_test_guard_kb;
+#define venus_log(dev, fmt, ...) \
+	do { if (venus_test_log) dev_info(dev, "TEST " fmt, ##__VA_ARGS__); } while (0)
 void venus_recovery_rearm(struct venus_core *core);
 int venus_wait_recovery(struct venus_core *core, bool nonblock);
 #endif

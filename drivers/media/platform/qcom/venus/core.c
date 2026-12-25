@@ -29,6 +29,27 @@
 #include "pm_helpers.h"
 #include "hfi_venus_io.h"
 
+/*
+ * Test kernel only: find out which buffer the encoder of the SDM845 writes
+ * beyond. All of them are read when a stream starts.
+ */
+bool venus_test_log;
+module_param_named(test_log, venus_test_log, bool, 0644);
+MODULE_PARM_DESC(test_log, "log buffer addresses and firmware messages");
+unsigned int venus_test_core;
+module_param_named(test_core, venus_test_core, uint, 0644);
+MODULE_PARM_DESC(test_core, "encoder core: 0 = driver decides, 1 or 2");
+unsigned int venus_test_work_mode;
+module_param_named(test_work_mode, venus_test_work_mode, uint, 0644);
+MODULE_PARM_DESC(test_work_mode, "encoder work mode: 0 = driver decides, 1 or 2");
+bool venus_test_perf_mode;
+module_param_named(test_perf_mode, venus_test_perf_mode, bool, 0644);
+MODULE_PARM_DESC(test_perf_mode, "always set the encoder's perf mode, as the vendor driver does");
+unsigned int venus_test_guard_kb;
+module_param_named(test_guard_kb, venus_test_guard_kb, uint, 0644);
+MODULE_PARM_DESC(test_guard_kb, "allocate this much more behind each internal buffer, unknown to the firmware");
+EXPORT_SYMBOL_GPL(venus_test_log);
+
 static void venus_coredump(struct venus_core *core)
 {
 	struct device *dev;

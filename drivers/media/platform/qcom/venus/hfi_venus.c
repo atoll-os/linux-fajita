@@ -866,6 +866,11 @@ static int venus_interface_queues_init(struct venus_hfi_device *hdev)
 	return 0;
 }
 
+static u32 venus_test_fw_debug(void)
+{
+	return venus_test_log ? venus_fw_debug | HFI_DEBUG_MSG_HIGH | HFI_DEBUG_MSG_MEDIUM : venus_fw_debug;
+}
+
 static int venus_sys_set_debug(struct venus_hfi_device *hdev, u32 debug)
 {
 	struct hfi_sys_set_property_pkt *pkt;
@@ -958,7 +963,7 @@ static int venus_sys_set_default_properties(struct venus_hfi_device *hdev)
 	const struct venus_resources *res = hdev->core->res;
 	int ret;
 
-	ret = venus_sys_set_debug(hdev, venus_fw_debug);
+	ret = venus_sys_set_debug(hdev, venus_test_fw_debug());
 	if (ret)
 		dev_warn(dev, "setting fw debug msg ON failed (%d)\n", ret);
 
@@ -1005,7 +1010,10 @@ static void venus_flush_debug_queue(struct venus_hfi_device *hdev)
 		if (pkt->hdr.pkt_type != HFI_MSG_SYS_COV) {
 			struct hfi_msg_sys_debug_pkt *pkt = packet;
 
-			dev_dbg(dev, VDBGFW "%s", pkt->msg_data);
+			if (venus_test_log)
+				venus_log(dev, VDBGFW "%s", pkt->msg_data);
+			else
+				dev_dbg(dev, VDBGFW "%s", pkt->msg_data);
 		}
 	}
 }
@@ -1091,6 +1099,8 @@ static void venus_process_msg_sys_error(struct venus_hfi_device *hdev,
 	if (event_pkt->event_id != HFI_EVENT_SYS_ERROR)
 		return;
 
+	/* Test kernel: the last messages, unreadable once the state is DEINIT */
+	venus_flush_debug_queue(hdev);
 	venus_set_state(hdev, VENUS_STATE_DEINIT);
 
 	venus_sfr_print(hdev);
@@ -1139,6 +1149,7 @@ static irqreturn_t venus_isr_thread(struct venus_core *core)
 	if (test_and_clear_bit(0, &hdev->irq_storm)) {
 		dev_err(core->dev, "firmware is dead, interrupt storm (status %#x)\n",
 			hdev->irq_status);
+		venus_flush_debug_queue(hdev);
 		venus_set_state(hdev, VENUS_STATE_DEINIT);
 		venus_sfr_print(hdev);
 		hfi_process_watchdog_timeout(core);
@@ -1269,7 +1280,7 @@ static int venus_session_init(struct venus_inst *inst, u32 session_type,
 	struct hfi_session_init_pkt pkt;
 	int ret;
 
-	ret = venus_sys_set_debug(hdev, venus_fw_debug);
+	ret = venus_sys_set_debug(hdev, venus_test_fw_debug());
 	if (ret)
 		goto err;
 

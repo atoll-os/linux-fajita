@@ -808,10 +808,15 @@ static int decide_core(struct venus_inst *inst)
 
 	min_loaded_core(inst, &min_coreid, &min_load, false);
 	min_loaded_core(inst, &min_lp_coreid, &min_lp_load, true);
+	if (inst->session_type == VIDC_SESSION_TYPE_ENC &&
+	    (venus_test_core == 1 || venus_test_core == 2))
+		min_coreid = venus_test_core == 1 ? VIDC_CORE_ID_1 : VIDC_CORE_ID_2;
 
 	if (cur_inst_load + min_load <= max_freq) {
 		inst->clk_data.core_id = min_coreid;
 		cu.video_core_enable_mask = min_coreid;
+		if (venus_test_perf_mode)
+			power_save_mode_enable(inst, false);
 	} else if (cur_inst_lp_load + min_load <= max_freq) {
 		/* Move current instance to LP and return */
 		inst->clk_data.core_id = min_coreid;
@@ -828,6 +833,10 @@ static int decide_core(struct venus_inst *inst)
 	}
 
 done:
+	venus_log(dev, "session type %u, core mask %u, %ux%u (buffer %ux%u), fps %llu, load %u, max freq %lu\n",
+		  inst->session_type, cu.video_core_enable_mask, inst->width,
+		  inst->height, inst->out_width, inst->out_height,
+		  (u64)inst->fps, cur_inst_load, max_freq);
 	return hfi_session_set_property(inst, ptype, &cu);
 }
 

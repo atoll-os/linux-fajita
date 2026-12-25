@@ -28,6 +28,7 @@ enum dpb_buf_owner {
 };
 
 struct intbuf {
+	size_t alloc;
 	struct list_head list;
 	u32 type;
 	size_t size;
@@ -256,9 +257,10 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 
 		buf->type = bufreq.type;
 		buf->size = bufreq.size;
+		buf->alloc = buf->size + min(venus_test_guard_kb, 4096U) * SZ_1K;
 		buf->attrs = DMA_ATTR_WRITE_COMBINE |
 			     DMA_ATTR_NO_KERNEL_MAPPING;
-		buf->va = dma_alloc_attrs(dev, buf->size, &buf->da, GFP_KERNEL,
+		buf->va = dma_alloc_attrs(dev, buf->alloc, &buf->da, GFP_KERNEL,
 					  buf->attrs);
 		if (!buf->va) {
 			ret = -ENOMEM;
@@ -270,6 +272,11 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 		bd.buffer_type = buf->type;
 		bd.num_buffers = 1;
 		bd.device_addr = buf->da;
+
+		venus_log(dev, "internal type %#x: %#llx..%#llx, guard to %#llx, count %u, align %u\n",
+			  buf->type, (u64)buf->da, (u64)buf->da + buf->size,
+			  (u64)buf->da + buf->alloc, bufreq.count_actual,
+			  bufreq.alignment);
 
 		ret = hfi_session_set_buffers(inst, &bd);
 		if (ret) {
@@ -283,7 +290,7 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 	return 0;
 
 dma_free:
-	dma_free_attrs(dev, buf->size, buf->va, buf->da, buf->attrs);
+	dma_free_attrs(dev, buf->alloc, buf->va, buf->da, buf->attrs);
 fail:
 	kfree(buf);
 	return ret;
@@ -305,7 +312,7 @@ static int intbufs_unset_buffers(struct venus_inst *inst)
 		ret = hfi_session_unset_buffers(inst, &bd);
 
 		list_del_init(&buf->list);
-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
+		dma_free_attrs(inst->core->dev, buf->alloc, buf->va, buf->da,
 			       buf->attrs);
 		kfree(buf);
 	}
@@ -506,6 +513,9 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	memset(&fdata, 0, sizeof(fdata));
 	fdata.alloc_len = buf->size;
 	fdata.device_addr = buf->dma_addr;
+	if (inst->sequence_out + inst->sequence_cap < 2)
+		venus_log(inst->core->dev, "queue %u: %#llx..%#llx\n", vbuf->vb2_buf.type,
+			  (u64)buf->dma_addr, (u64)buf->dma_addr + buf->size);
 	fdata.timestamp = vb->timestamp;
 	do_div(fdata.timestamp, NSEC_PER_USEC);
 	fdata.flags = 0;
@@ -1155,6 +1165,10 @@ static u32 venus_helper_get_work_mode(struct venus_inst *inst)
 	u32 num_mbs;
 
 	mode = VIDC_WORK_MODE_2;
+	if (inst->session_type == VIDC_SESSION_TYPE_ENC &&
+	    (venus_test_work_mode == 1 || venus_test_work_mode == 2))
+		return venus_test_work_mode == 1 ? VIDC_WORK_MODE_1 : VIDC_WORK_MODE_2;
+
 	if (inst->session_type == VIDC_SESSION_TYPE_DEC) {
 		num_mbs = (ALIGN(inst->height, 16) * ALIGN(inst->width, 16)) / 256;
 		if (inst->hfi_codec == HFI_VIDEO_CODEC_MPEG2 ||
