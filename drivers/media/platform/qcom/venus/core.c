@@ -56,6 +56,36 @@ static void venus_coredump(struct venus_core *core)
 	dev_coredumpv(dev, data, mem_size, GFP_KERNEL);
 }
 
+/*
+ * After a system error the interrupt stays masked until the firmware has been
+ * booted again: a dead firmware can leave the level interrupt asserted.
+ * @irq_masked keeps disable_irq() and enable_irq() balanced however many errors
+ * are reported meanwhile.
+ */
+static void venus_irq_mask(struct venus_core *core)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&core->irq_lock, flags);
+	if (!core->irq_masked) {
+		core->irq_masked = true;
+		disable_irq_nosync(core->irq);
+	}
+	raw_spin_unlock_irqrestore(&core->irq_lock, flags);
+}
+
+static void venus_irq_unmask(struct venus_core *core)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&core->irq_lock, flags);
+	if (core->irq_masked) {
+		core->irq_masked = false;
+		enable_irq(core->irq);
+	}
+	raw_spin_unlock_irqrestore(&core->irq_lock, flags);
+}
+
 static void venus_event_notify(struct venus_core *core, u32 event)
 {
 	struct venus_inst *inst;
@@ -68,14 +98,24 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 		return;
 	}
 
+	venus_irq_mask(core);
+
+	if (test_and_set_bit(0, &core->sys_error)) {
+		/*
+		 * The recovery is running and may be waiting for the firmware
+		 * to answer, with core->lock held: end that wait.
+		 */
+		core->error = HFI_ERR_SYS_FATAL;
+		complete(&core->done);
+		return;
+	}
+
 	mutex_lock(&core->lock);
-	set_bit(0, &core->sys_error);
 	set_bit(0, &core->dump_core);
 	list_for_each_entry(inst, &core->instances, list)
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
 	mutex_unlock(&core->lock);
 
-	disable_irq_nosync(core->irq);
 	schedule_delayed_work(&core->work, msecs_to_jiffies(10));
 }
 
@@ -91,7 +131,10 @@ static void venus_sys_error_handler(struct work_struct *work)
 			container_of(work, struct venus_core, work.work);
 	int ret, i, max_attempts = RPM_WAIT_FOR_IDLE_MAX_ATTEMPTS;
 	const char *err_msg = "";
-	bool failed = false, irq_enabled;
+	bool failed = false;
+
+	/* The interrupt is masked, let a running handler finish */
+	synchronize_irq(core->irq);
 
 	ret = pm_runtime_get_sync(core->dev);
 	if (ret < 0) {
@@ -147,14 +190,8 @@ static void venus_sys_error_handler(struct work_struct *work)
 		failed = true;
 	}
 
-	/*
-	 * With the firmware not booted, its level interrupt can stay asserted
-	 * and unmasking it storms the CPU this worker runs on, starving the
-	 * recovery itself. Keep it masked and retry.
-	 */
-	irq_enabled = !failed;
-	if (irq_enabled)
-		enable_irq(core->irq);
+	if (!failed)
+		venus_irq_unmask(core);
 
 	mutex_unlock(&core->lock);
 
@@ -168,9 +205,18 @@ static void venus_sys_error_handler(struct work_struct *work)
 
 	pm_runtime_put_sync(core->dev);
 
+	/* The new firmware may have failed as well since the unmask */
+	raw_spin_lock_irq(&core->irq_lock);
+	if (!failed && core->irq_masked) {
+		err_msg = "keep the firmware running";
+		failed = true;
+	}
+	if (!failed)
+		clear_bit(0, &core->sys_error);
+	raw_spin_unlock_irq(&core->irq_lock);
+
 	if (failed) {
-		if (irq_enabled)
-			disable_irq_nosync(core->irq);
+		venus_irq_mask(core);
 		dev_warn_ratelimited(core->dev,
 				     "System error has occurred, recovery failed to %s\n",
 				     err_msg);
@@ -179,11 +225,7 @@ static void venus_sys_error_handler(struct work_struct *work)
 	}
 
 	dev_warn(core->dev, "system error has occurred (recovered)\n");
-
-	mutex_lock(&core->lock);
-	clear_bit(0, &core->sys_error);
 	wake_up_all(&core->sys_err_done);
-	mutex_unlock(&core->lock);
 }
 
 static u32 to_v4l2_codec_type(u32 codec)
@@ -495,6 +537,7 @@ static int venus_probe(struct platform_device *pdev)
 
 	INIT_LIST_HEAD(&core->instances);
 	mutex_init(&core->lock);
+	raw_spin_lock_init(&core->irq_lock);
 	INIT_DELAYED_WORK(&core->work, venus_sys_error_handler);
 	init_waitqueue_head(&core->sys_err_done);
 
