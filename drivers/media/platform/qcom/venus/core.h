@@ -614,4 +614,5 @@ is_fw_rev_or_older(struct venus_core *core, u32 vmajor, u32 vminor, u32 vrev)
 }
 
 void venus_close_common(struct venus_inst *inst, struct file *filp);
+void venus_irq_mask(struct venus_core *core);
 #endif
