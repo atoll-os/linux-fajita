@@ -1369,6 +1369,8 @@ static void ath10k_snoc_quirks_init(struct ath10k *ar)
 
 	ar->no_160mhz = of_property_read_bool(dev->of_node,
 					      "qcom,snoc-no-160mhz-quirk");
+	ar->no_2ghz_ht40 = of_property_read_bool(dev->of_node,
+						 "qcom,snoc-no-2ghz-ht40-quirk");
 }
 
 int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)

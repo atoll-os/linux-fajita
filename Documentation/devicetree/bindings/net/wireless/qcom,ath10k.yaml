@@ -199,6 +199,12 @@ properties:
       Quirk specifying that the firmware reports support for 160 and 80+80 MHz
       channels in the 5 GHz band, but the board does not support them
 
+  qcom,snoc-no-2ghz-ht40-quirk:
+    type: boolean
+    description:
+      Quirk specifying that 40 MHz channels in the 2.4 GHz band must not be
+      used on this board
+
   qcom,snoc-host-cap-skip-quirk:
     type: boolean
     description:

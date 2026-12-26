@@ -1035,8 +1035,9 @@ struct ath10k {
 	u32 hw_eeprom_rd;
 	u32 ht_cap_info;
 	u32 vht_cap_info;
-	/* The firmware reports these widths, but the board lacks them */
+	/* Channel widths that this board must not use */
 	bool no_160mhz;
+	bool no_2ghz_ht40;
 	u32 vht_supp_mcs;
 	u32 num_rf_chains;
 	u32 max_spatial_stream;
