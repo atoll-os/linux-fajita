@@ -1366,6 +1366,9 @@ static void ath10k_snoc_quirks_init(struct ath10k *ar)
 
 	if (of_property_read_bool(dev->of_node, "qcom,snoc-host-cap-skip-quirk"))
 		set_bit(ATH10K_SNOC_FLAG_SKIP_HOST_CAP_QUIRK, &ar_snoc->flags);
+
+	ar->no_160mhz = of_property_read_bool(dev->of_node,
+					      "qcom,snoc-no-160mhz-quirk");
 }
 
 int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)

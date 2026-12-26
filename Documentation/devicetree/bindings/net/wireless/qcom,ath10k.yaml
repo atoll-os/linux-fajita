@@ -193,6 +193,12 @@ properties:
       Quirk specifying that the firmware expects the 8bit version
       of the host capability QMI request
 
+  qcom,snoc-no-160mhz-quirk:
+    type: boolean
+    description:
+      Quirk specifying that the firmware reports support for 160 and 80+80 MHz
+      channels in the 5 GHz band, but the board does not support them
+
   qcom,snoc-host-cap-skip-quirk:
     type: boolean
     description:

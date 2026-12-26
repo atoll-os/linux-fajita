@@ -1620,6 +1620,7 @@
 
 	qcom,calibration-variant = "oneplus_sdm845";
 	qcom,snoc-host-cap-8bit-quirk;
+	qcom,snoc-no-160mhz-quirk;
 
 	status = "okay";
 };
