@@ -24,6 +24,12 @@
 
 #define ATH10K_QMI_CLIENT_ID		0x4b4e454c
 #define ATH10K_QMI_TIMEOUT		30
+#define ATH10K_QMI_CAP_RETRIES		10
+#define ATH10K_QMI_CAP_RETRY_DELAY_MS	500
+
+/* The name comes from Qualcomm's own driver for this firmware (icnss) */
+#define QMI_ERR_PLAT_CCPM_CLK_INIT_FAILED_V01	119
+
 #define SMEM_IMAGE_VERSION_TABLE       469
 #define SMEM_IMAGE_TABLE_CNSS_INDEX     13
 #define SMEM_IMAGE_VERSION_ENTRY_SIZE	128
@@ -99,6 +105,8 @@ static int ath10k_qmi_setup_msa_permissions(struct ath10k_qmi *qmi)
 			goto err_unmap;
 	}
 
+	qmi->msa_assigned = true;
+
 	return 0;
 
 err_unmap:
@@ -113,6 +121,12 @@ static void ath10k_qmi_remove_msa_permission(struct ath10k_qmi *qmi)
 
 	if (qmi->msa_fixed_perm)
 		return;
+
+	/* Never handed over, or already taken back */
+	if (!qmi->msa_assigned)
+		return;
+
+	qmi->msa_assigned = false;
 
 	for (i = 0; i < qmi->nr_mem_region; i++)
 		ath10k_qmi_unmap_msa_permission(qmi, &qmi->mem_region[i]);
@@ -601,6 +615,11 @@ static int ath10k_qmi_cap_send_sync_msg(struct ath10k_qmi *qmi)
 		goto out;
 
 	if (resp->resp.result != QMI_RESULT_SUCCESS_V01) {
+		if (resp->resp.error == QMI_ERR_PLAT_CCPM_CLK_INIT_FAILED_V01) {
+			ret = -EAGAIN;
+			goto out;
+		}
+
 		ath10k_err(ar, "capability req rejected: %d\n", resp->resp.error);
 		ret = -EINVAL;
 		goto out;
@@ -805,11 +824,73 @@ out:
 	return ret;
 }
 
+/* The firmware is gone, or the driver is being removed */
+static bool ath10k_qmi_server_is_gone(struct ath10k_qmi *qmi)
+{
+	struct ath10k_qmi_driver_event *event;
+	bool gone = false;
+
+	if (READ_ONCE(qmi->state) == ATH10K_QMI_STATE_DEINIT)
+		return true;
+
+	spin_lock(&qmi->event_lock);
+	list_for_each_entry(event, &qmi->event_list, list) {
+		if (event->type == ATH10K_QMI_EVENT_SERVER_EXIT) {
+			gone = true;
+			break;
+		}
+	}
+	spin_unlock(&qmi->event_lock);
+
+	return gone;
+}
+
+/*
+ * The firmware sometimes answers the capability request with "platform clock
+ * init failed". Without the capabilities there is no Wi-Fi until the modem
+ * restarts, so ask again, but not forever. Only this request is repeated: the
+ * MSA memory has been handed over by now and must not be assigned twice.
+ */
+static int ath10k_qmi_get_cap(struct ath10k_qmi *qmi)
+{
+	struct ath10k *ar = qmi->ar;
+	int ret;
+	int i;
+
+	for (i = 0; ; i++) {
+		ret = ath10k_qmi_cap_send_sync_msg(qmi);
+		if (ret != -EAGAIN)
+			break;
+
+		if (i == ATH10K_QMI_CAP_RETRIES) {
+			ath10k_err(ar, "capability req rejected: %d, giving up after %d retries\n",
+				   QMI_ERR_PLAT_CCPM_CLK_INIT_FAILED_V01, i);
+			return ret;
+		}
+
+		if (!i)
+			ath10k_warn(ar, "capability req rejected: %d, retrying\n",
+				    QMI_ERR_PLAT_CCPM_CLK_INIT_FAILED_V01);
+
+		msleep(ATH10K_QMI_CAP_RETRY_DELAY_MS);
+
+		if (ath10k_qmi_server_is_gone(qmi))
+			return -ENODEV;
+	}
+
+	if (i && !ret)
+		ath10k_info(ar, "capability req accepted after %d retries\n", i);
+
+	return ret;
+}
+
 static void ath10k_qmi_event_server_arrive(struct ath10k_qmi *qmi)
 {
 	struct ath10k *ar = qmi->ar;
 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
 	int ret;
+
+	qmi->cap_valid = false;
 
 	ret = ath10k_qmi_ind_register_send_sync_msg(qmi);
 	if (ret)
@@ -849,9 +930,16 @@ static void ath10k_qmi_event_server_arrive(struct ath10k_qmi *qmi)
 	if (ret)
 		goto err_setup_msa;
 
-	ret = ath10k_qmi_cap_send_sync_msg(qmi);
+	/*
+	 * The firmware has been told that it can use the MSA memory. If it
+	 * keeps rejecting the request, leave the memory with it until it is
+	 * gone, see ath10k_qmi_event_server_exit().
+	 */
+	ret = ath10k_qmi_get_cap(qmi);
 	if (ret)
-		goto err_setup_msa;
+		return;
+
+	qmi->cap_valid = true;
 
 	return;
 
@@ -918,6 +1006,10 @@ static void ath10k_qmi_event_server_exit(struct ath10k_qmi *qmi)
 static void ath10k_qmi_event_msa_ready(struct ath10k_qmi *qmi)
 {
 	int ret;
+
+	/* The board file is chosen by the ids in the capabilities */
+	if (!qmi->cap_valid)
+		return;
 
 	ret = ath10k_qmi_fetch_board_file(qmi);
 	if (ret)
