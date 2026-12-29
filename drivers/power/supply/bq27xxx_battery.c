@@ -1481,6 +1481,28 @@ out:
 	return ret;
 }
 
+/*
+ * Log the battery data that the chip works with, before anything is written.
+ * Uses a buffer of its own: a filled one would let bq27xxx_battery_set_config()
+ * write values that it leaves alone today.
+ */
+static void bq27xxx_battery_log_config(struct bq27xxx_device_info *di)
+{
+	struct bq27xxx_dm_buf buf = BQ27XXX_DM_BUF(di, BQ27XXX_DM_DESIGN_CAPACITY);
+	__be16 *val;
+	int i;
+
+	if (bq27xxx_battery_read_dm_block(di, &buf) < 0)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(bq27xxx_dm_reg_name); i++) {
+		val = bq27xxx_dm_reg_ptr(&buf, &di->dm_regs[i]);
+		if (val)
+			dev_info(di->dev, "chip holds %s %u\n",
+				 bq27xxx_dm_reg_name[i], be16_to_cpup(val));
+	}
+}
+
 static void bq27xxx_battery_set_config(struct bq27xxx_device_info *di,
 				       struct power_supply_battery_info *info)
 {
@@ -1490,6 +1512,9 @@ static void bq27xxx_battery_set_config(struct bq27xxx_device_info *di,
 
 	if (bq27xxx_battery_unseal(di) < 0)
 		return;
+
+	if (di->opts & BQ27XXX_O_RAM)
+		bq27xxx_battery_log_config(di);
 
 	if (info->charge_full_design_uah != -EINVAL &&
 	    info->energy_full_design_uwh != -EINVAL) {
